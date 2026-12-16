@@ -25,7 +25,7 @@ import agent
 def make_setup():
     sub_id = 2
     block_id = 2
-    trial_id = 17
+    trial_id = 15
     _, _, obj_names = agent.get_items(block_id, trial_id)
 
     return {
@@ -34,8 +34,9 @@ def make_setup():
         "n_selected": 10,
         "n_obj": len(obj_names),
         "obj_names": obj_names,
-        "aspiration": np.array([120.8, 38.1, 21.1, 13.5, 211.4]), # trial17
+        # "aspiration": np.array([120.8, 38.1, 21.1, 13.5, 211.4]), # trial17
         # "aspiration": np.array([109.88, 42.28, 15.98, 25.06, 186.81]), # trial16
+        "aspiration": np.array([136.4, 90.2, 22.8, 31.4, 229.4]), # trial15
     }
 
 

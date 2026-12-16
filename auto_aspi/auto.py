@@ -24,7 +24,7 @@ EDA_PARAMS = {
     "generations": 150, ## changed from 200 to match agent.py
     "max_no_improve_gen": 3,
     "max_row_diff": 0.1,
-    "seed": 2+17,  ## change from 1123 to match agent.py
+    "seed": 2+15,  ## change from 1123 to match agent.py
     "if_rank": True,
     "temp": 0.1,
 }
@@ -38,7 +38,7 @@ CYCLE_DAMP = 0.5
 # How choose_step turns the validity radii of the chosen objective into a step size:
 # "median", "weighted" (obj_weight-weighted average), "min" (most conservative), or
 # "absolute" (min over j of the step where the curvature error in o_j reaches ABS_TOL * IQR_j).
-RADIUS_AGG = "absolute"
+RADIUS_AGG = "median"
 
 # Allowed curvature error for "absolute", as a fraction of each objective's IQR.
 ABS_TOL = 0.1
@@ -161,6 +161,8 @@ def choose_step(betas, radii_raw, radii_pct, obj_weight, radius_agg=None,
 
     if radius_agg == "median":
         change = float(np.median(raw_row[valid_idx]))
+    elif radius_agg == "mean":
+        change = float(np.mean(raw_row[valid_idx]))
     elif radius_agg == "weighted":
         w = np.asarray(obj_weight, dtype=float)[valid_idx]
         if w.sum() > 0:
