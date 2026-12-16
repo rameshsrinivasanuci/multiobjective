@@ -24,7 +24,7 @@ EDA_PARAMS = {
     "generations": 150, ## changed from 200 to match agent.py
     "max_no_improve_gen": 3,
     "max_row_diff": 0.1,
-    "seed": 2+15,  ## change from 1123 to match agent.py
+    # "seed" is set per run in obtain_front as sub_id + trial_id (same as agent.py)
     "if_rank": True,
     "temp": 0.1,
 }
@@ -35,10 +35,18 @@ DENSITY_THRESHOLD = 0.8
 OUTER_CYCLE_ROUND = 1
 CYCLE_DAMP = 0.5
 
+# Outer-loop convergence: stop once the aspiration moves less than OUTER_TOL IQRs
+# in every objective, i.e. max_j |a_{t+1,j} - a_{t,j}| / IQR_j < OUTER_TOL.
+# IQR is taken from the current outer step's (density-filtered) front.
+OUTER_TOL = 0.15
+
 # How choose_step turns the validity radii of the chosen objective into a step size:
 # "median", "weighted" (obj_weight-weighted average), "min" (most conservative), or
 # "absolute" (min over j of the step where the curvature error in o_j reaches ABS_TOL * IQR_j).
 RADIUS_AGG = "median"
+
+# Inner-loop steps run inside each outer step (one step, then the aspiration moves).
+INNER_STEPS_PER_OUTER = 1
 
 # Allowed curvature error for "absolute", as a fraction of each objective's IQR.
 ABS_TOL = 0.1
@@ -201,17 +209,19 @@ def move_query(info, query_pt, betas_raw, obj_change_i, change):
 def run_inner_loop(
     info, mrs_params, aspiration, obj_weight,
     query_idx, query_pt, n_inner, run_dir, outer_i,
-    change_scale=1.0,
+    change_scale=1.0, radius_agg=None,
 ):
+    radius_agg = radius_agg or RADIUS_AGG
     records = []
     visited = {query_idx}
     stop_reason = "max_steps"
 
     for inner_i in range(n_inner):
         betas_raw, betas, radii_raw, radii_pct = analyze_point(info, mrs_params, query_idx)
-        curv = compute_curvature(info, mrs_params, query_idx) if RADIUS_AGG == "absolute" else None
+        curv = compute_curvature(info, mrs_params, query_idx) if radius_agg == "absolute" else None
         betas_weighted, obj_change_i, change = choose_step(
-            betas, radii_raw, radii_pct, obj_weight, curv=curv, iqr=info["iqr"],
+            betas, radii_raw, radii_pct, obj_weight, radius_agg=radius_agg,
+            curv=curv, iqr=info["iqr"],
         )
         change_raw = change
         if np.isfinite(change) and change_scale != 1.0:
@@ -230,6 +240,7 @@ def run_inner_loop(
             "change_raw": change_raw,
             "change": change,
             "change_scale": change_scale,
+            "radius_agg": radius_agg,
             "target": None,
             "new_query_idx": None,
         }
@@ -260,6 +271,12 @@ def run_inner_loop(
 # ---------------------------------------------------------------------------
 # Outer-loop pieces
 # ---------------------------------------------------------------------------
+def eda_seed(setup):
+    """EDA seed for a run: sub_id + trial_id, as agent.py seeds the game's hg_eda.
+    sub_id is the original subject id (the one in nba_game/data/sub_data)."""
+    return int(setup["sub_id"]) + int(setup["trial_id"])
+
+
 def obtain_front(aspiration, items, capacity, setup, cache_path):
     """Return (pf_raw, ps_raw) for `aspiration`.
     Tries `cache_path` first, and otherwise runs the EDA.
@@ -279,13 +296,14 @@ def obtain_front(aspiration, items, capacity, setup, cache_path):
         except Exception as exc:
             print(f"could not load cached front ({exc})")
 
-    print(f"running EDA with aspiration {np.round(aspiration, 1)}")
+    print(f"running EDA with aspiration {np.round(aspiration, 1)} (seed {eda_seed(setup)})")
     eda_run = eda_distance.KnapsackEDA(  ##changed from eda_distance_copy to eda_distance to match agent.py
         items=items,
         capacity=capacity,
         n_selected=setup["n_selected"],
         n_obj=setup["n_obj"],
         aspi=np.asarray(aspiration, dtype=float),
+        seed=eda_seed(setup),
         **EDA_PARAMS,
     )
     results = eda_run.run()
@@ -314,7 +332,11 @@ def compute_obj_weight(pf, reference_point):
 # ---------------------------------------------------------------------------
 # Run outer loop (run inner loop once inside)
 # ---------------------------------------------------------------------------
-def run_outer_loop(n_outer, run_dir, setup):
+def run_outer_loop(n_outer, run_dir, setup, outer_tol=None, radius_agg=None):
+    """Run up to n_outer outer steps; stop early once the aspiration converges
+    (max_j |a_{t+1,j} - a_{t,j}| / IQR_j < outer_tol, default OUTER_TOL).
+    radius_agg picks the step-size rule (see choose_step); default RADIUS_AGG."""
+    outer_tol = OUTER_TOL if outer_tol is None else outer_tol
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
 
@@ -329,6 +351,7 @@ def run_outer_loop(n_outer, run_dir, setup):
     # damp the next outer step's change by CYCLE_DAMP instead of stopping.
     visited = {point_key(aspiration)}
     damp_next = False
+    aspi_move = np.nan
 
     for outer_i in range(n_outer):
         print(f"=== outer step {outer_i}: aspiration {np.round(aspiration, 1)} ===")
@@ -351,8 +374,8 @@ def run_outer_loop(n_outer, run_dir, setup):
         # run inner loop once during each outer loop
         final_idx, final_pt, records, stop_reason = run_inner_loop(
             info, mrs_params, aspiration, obj_weight,
-            query_idx, query_pt, 1, outer_dir, outer_i,
-            change_scale=change_scale,
+            query_idx, query_pt, INNER_STEPS_PER_OUTER, outer_dir, outer_i,
+            change_scale=change_scale, radius_agg=radius_agg,
         )
         all_records.extend(records)
 
@@ -374,6 +397,12 @@ def run_outer_loop(n_outer, run_dir, setup):
             )
         visited.add(new_key)
 
+        # Scale-free convergence check on the aspiration move.
+        aspi_move = float(np.max(
+            np.abs(np.asarray(next_aspiration, dtype=float) - aspiration) / info["iqr"]
+        ))
+        converged = aspi_move < outer_tol
+
         # extra information for outer loop
         outer_summary.append({
             "pf_size": len(pf),
@@ -383,9 +412,19 @@ def run_outer_loop(n_outer, run_dir, setup):
             "cycle_detected": cycle_detected,
             "used_target": used_target,
             "next_aspiration": np.asarray(next_aspiration, dtype=float).copy(),
+            "aspi_move_iqr": aspi_move,
+            "converged": converged,
         })
 
         aspiration = np.asarray(next_aspiration, dtype=float).copy()
+
+        if converged:
+            print(f"outer loop converged at step {outer_i}: aspiration moved "
+                  f"{aspi_move:.4f} IQR < tol {outer_tol}")
+            break
+    else:
+        print(f"outer loop stopped: reached n_outer={n_outer} without converging "
+              f"(last move {aspi_move:.4f} IQR, tol {outer_tol})")
 
     save_records(all_records, run_dir / "outer_records.pkl")
     return all_records, outer_summary
