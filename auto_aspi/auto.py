@@ -35,10 +35,22 @@ DENSITY_THRESHOLD = 0.8
 OUTER_CYCLE_ROUND = 1
 CYCLE_DAMP = 0.5
 
-# Outer-loop convergence: stop once the aspiration moves less than OUTER_TOL IQRs
-# in every objective, i.e. max_j |a_{t+1,j} - a_{t,j}| / IQR_j < OUTER_TOL.
+# Previous outer-loop convergence rule (commented out in run_outer_loop; aspi_move is
+# still recorded): stop once the aspiration moves less than OUTER_TOL IQRs in every
+# objective, i.e. max_j |a_{t+1,j} - a_{t,j}| / IQR_j < OUTER_TOL.
 # IQR is taken from the current outer step's (density-filtered) front.
-OUTER_TOL = 0.15
+OUTER_TOL = 0.1
+
+# Outer-loop convergence: stop once no objective is clearly the cheapest to improve.
+# s = betas_weighted (betas @ obj_weight) at the outer step's query point, and
+# s_(1) >= s_(2) its two largest entries (largest = cheapest objective to improve):
+#     rel_gap = (s_(1) - s_(2)) / |s_(1)|
+# Stop after REL_GAP_PERSIST consecutive outer steps with rel_gap < REL_GAP_TOL.
+# rel_gap is undefined (NaN) when some s_i >= 0 (raising i costs nothing, so there is a
+# clear winner) or |s_(1)| < REL_GAP_FLOOR; such steps count as "do not stop".
+REL_GAP_TOL = 0.1
+REL_GAP_PERSIST = 2
+REL_GAP_FLOOR = 0.01
 
 # How choose_step turns the validity radii of the chosen objective into a step size:
 # "median", "weighted" (obj_weight-weighted average), "min" (most conservative), or
@@ -321,6 +333,16 @@ def prepare_front(pf_raw, output_dir, setup):
     return pf, kept_index, info
 
 
+def relative_gap(betas_weighted, floor=REL_GAP_FLOOR):
+    """(s_(1) - s_(2)) / |s_(1)| for the two largest entries of betas_weighted.
+    NaN when some entry is >= 0 or |s_(1)| < floor (the ratio is not meaningful there)."""
+    s = np.asarray(betas_weighted, dtype=float)
+    top = np.sort(s)[::-1]
+    if (s >= 0).any() or abs(top[0]) < floor:
+        return np.nan
+    return float((top[0] - top[1]) / abs(top[0]))
+
+
 def compute_obj_weight(pf, reference_point):
     obj_weight = np.array([
         percentileofscore(pf[:, i], reference_point[i])
@@ -332,11 +354,17 @@ def compute_obj_weight(pf, reference_point):
 # ---------------------------------------------------------------------------
 # Run outer loop (run inner loop once inside)
 # ---------------------------------------------------------------------------
-def run_outer_loop(n_outer, run_dir, setup, outer_tol=None, radius_agg=None):
-    """Run up to n_outer outer steps; stop early once the aspiration converges
-    (max_j |a_{t+1,j} - a_{t,j}| / IQR_j < outer_tol, default OUTER_TOL).
+def run_outer_loop(n_outer, run_dir, setup, outer_tol=None, radius_agg=None,
+                   rel_gap_tol=None, rel_gap_persist=None):
+    """Run up to n_outer outer steps; stop early once no objective is clearly the
+    cheapest to improve: rel_gap (see relative_gap) < rel_gap_tol on rel_gap_persist
+    consecutive outer steps (defaults REL_GAP_TOL, REL_GAP_PERSIST).
+    The previous rule (max_j |a_{t+1,j} - a_{t,j}| / IQR_j < outer_tol, default
+    OUTER_TOL) is commented out below; aspi_move is still recorded in the summary.
     radius_agg picks the step-size rule (see choose_step); default RADIUS_AGG."""
     outer_tol = OUTER_TOL if outer_tol is None else outer_tol
+    rel_gap_tol = REL_GAP_TOL if rel_gap_tol is None else rel_gap_tol
+    rel_gap_persist = REL_GAP_PERSIST if rel_gap_persist is None else rel_gap_persist
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
 
@@ -352,6 +380,8 @@ def run_outer_loop(n_outer, run_dir, setup, outer_tol=None, radius_agg=None):
     visited = {point_key(aspiration)}
     damp_next = False
     aspi_move = np.nan
+    rel_gap = np.nan
+    n_small_gap = 0  # consecutive outer steps with rel_gap < rel_gap_tol
 
     for outer_i in range(n_outer):
         print(f"=== outer step {outer_i}: aspiration {np.round(aspiration, 1)} ===")
@@ -397,11 +427,17 @@ def run_outer_loop(n_outer, run_dir, setup, outer_tol=None, radius_agg=None):
             )
         visited.add(new_key)
 
-        # Scale-free convergence check on the aspiration move.
+        # Aspiration move in IQRs (recorded only; its stopping rule is commented out).
         aspi_move = float(np.max(
             np.abs(np.asarray(next_aspiration, dtype=float) - aspiration) / info["iqr"]
         ))
-        converged = aspi_move < outer_tol
+        # converged = aspi_move < outer_tol
+
+        # Convergence check: is one objective clearly the cheapest to improve?
+        # Use the first inner record, taken at the query point closest to the aspiration.
+        rel_gap = relative_gap(records[0]["betas_weighted"]) if records else np.nan
+        n_small_gap = n_small_gap + 1 if rel_gap < rel_gap_tol else 0  # NaN resets the count
+        converged = n_small_gap >= rel_gap_persist
 
         # extra information for outer loop
         outer_summary.append({
@@ -413,18 +449,27 @@ def run_outer_loop(n_outer, run_dir, setup, outer_tol=None, radius_agg=None):
             "used_target": used_target,
             "next_aspiration": np.asarray(next_aspiration, dtype=float).copy(),
             "aspi_move_iqr": aspi_move,
+            "rel_gap": rel_gap,
+            "n_small_gap": n_small_gap,
             "converged": converged,
         })
 
         aspiration = np.asarray(next_aspiration, dtype=float).copy()
 
+        print(f"outer step {outer_i}: rel_gap {rel_gap:.3f} "
+              f"({n_small_gap}/{rel_gap_persist} consecutive below {rel_gap_tol}), "
+              f"aspiration moved {aspi_move:.4f} IQR")
         if converged:
-            print(f"outer loop converged at step {outer_i}: aspiration moved "
-                  f"{aspi_move:.4f} IQR < tol {outer_tol}")
+            # print(f"outer loop converged at step {outer_i}: aspiration moved "
+            #       f"{aspi_move:.4f} IQR < tol {outer_tol}")
+            print(f"outer loop converged at step {outer_i}: rel_gap < {rel_gap_tol} "
+                  f"on {rel_gap_persist} consecutive outer steps")
             break
     else:
+        # print(f"outer loop stopped: reached n_outer={n_outer} without converging "
+        #       f"(last move {aspi_move:.4f} IQR, tol {outer_tol})")
         print(f"outer loop stopped: reached n_outer={n_outer} without converging "
-              f"(last move {aspi_move:.4f} IQR, tol {outer_tol})")
+              f"(last rel_gap {rel_gap:.3f}, tol {rel_gap_tol})")
 
     save_records(all_records, run_dir / "outer_records.pkl")
     return all_records, outer_summary

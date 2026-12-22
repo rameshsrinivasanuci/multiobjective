@@ -12,7 +12,8 @@ radius) or "absolute" (curvature error capped at ABS_TOL * IQR). Default: "media
 In batch mode each (subject, trial) runs the outer loop (one inner step per outer
 step) starting from the subject's first submitted aspiration ("slider_values" of
 "submission_number": 1). --steps is the maximum number of outer steps; the outer
-loop stops earlier once the aspiration converges (see OUTER_TOL in auto.py).
+loop stops earlier once no objective is clearly the cheapest to improve
+(see REL_GAP_TOL in auto.py).
 """
 
 import argparse
