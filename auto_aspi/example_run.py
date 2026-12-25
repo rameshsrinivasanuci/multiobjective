@@ -12,17 +12,15 @@ radius) or "absolute" (curvature error capped at ABS_TOL * IQR). Default: "media
 In batch mode each (subject, trial) runs the outer loop (one inner step per outer
 step) starting from the subject's first submitted aspiration ("slider_values" of
 "submission_number": 1). --steps is the maximum number of outer steps; the outer
-loop stops earlier once no objective is clearly the cheapest to improve
-(see REL_GAP_TOL in auto.py).
+loop stops earlier once even the cheapest objective costs too much to improve
+(see MAX_BETA_TOL in auto.py).
 """
 
 import argparse
 import json
-import pickle
 import traceback
 from pathlib import Path
 import numpy as np
-
 
 from auto import (
     RADIUS_AGG,
@@ -32,6 +30,7 @@ from auto import (
     prepare_front,
     run_inner_loop,
     run_outer_loop,
+    save_records,
 )
 import mrs
 import agent
@@ -40,44 +39,16 @@ SUB_DATA_DIR = Path("nba_game/data/sub_data")
 RADIUS_AGG_CHOICES = ("median", "absolute")
 
 
-def make_setup():
-    sub_id = 2
-    block_id = 2
-    trial_id = 15
+def make_setup(sub_id, block_id, trial_id):
+    """Setup for one run, starting from the subject's first submitted aspiration."""
     _, _, obj_names = agent.get_items(block_id, trial_id)
-
-    return {
-        "sub_id": sub_id,
-        "block_id": block_id,
-        "trial_id": trial_id,
-        "n_selected": 10,
-        "n_obj": len(obj_names),
-        "obj_names": obj_names,
-        # "aspiration": np.array([120.8, 38.1, 21.1, 13.5, 211.4]), # trial17
-        # "aspiration": np.array([109.88, 42.28, 15.98, 25.06, 186.81]), # trial16
-        "aspiration": np.array([136.4, 90.2, 22.8, 31.4, 229.4]), # trial15
-    }
-
-
-def load_first_aspiration(sub_id, block_id, trial_id, sub_data_dir=SUB_DATA_DIR):
-    """Return (slider_values, objective_names) of submission 1 for one trial."""
-    path = Path(sub_data_dir) / f"sub_{sub_id}" / f"sub_{sub_id}_block_{block_id}_trial_{trial_id}.json"
+    path = SUB_DATA_DIR / f"sub_{sub_id}" / f"sub_{sub_id}_block_{block_id}_trial_{trial_id}.json"
     with open(path) as f:
-        data = json.load(f)
-    firsts = [s for s in data["submissions"] if s["submission_number"] == 1]
-    if len(firsts) != 1:
-        raise ValueError(f"{path}: expected one submission_number 1, found {len(firsts)}")
-    return np.asarray(firsts[0]["slider_values"], dtype=float), firsts[0]["objective_names"]
-
-
-def make_subject_setup(sub_id, block_id, trial_id):
-    """Setup for one simulated run, with the subject's first aspiration."""
-    _, _, obj_names = agent.get_items(block_id, trial_id)
-    aspiration, slider_names = load_first_aspiration(sub_id, block_id, trial_id)
-    if list(slider_names) != list(obj_names):
-        raise ValueError(
-            f"objective order differs: sliders {slider_names} vs game data {obj_names}"
-        )
+        submissions = json.load(f)["submissions"]
+    first, = [s for s in submissions if s["submission_number"] == 1]  # exactly one
+    if list(first["objective_names"]) != list(obj_names):
+        raise ValueError(f"objective order differs: sliders {first['objective_names']} "
+                         f"vs game data {obj_names}")
     return {
         "sub_id": sub_id,
         "block_id": block_id,
@@ -85,7 +56,7 @@ def make_subject_setup(sub_id, block_id, trial_id):
         "n_selected": 10,
         "n_obj": len(obj_names),
         "obj_names": obj_names,
-        "aspiration": aspiration,
+        "aspiration": np.asarray(first["slider_values"], dtype=float),
     }
 
 
@@ -93,51 +64,20 @@ def run_inner_example(run_dir, setup, n_inner=5, radius_agg=RADIUS_AGG):
     """Run multiple inner steps on one fixed Pareto front."""
     run_dir.mkdir(parents=True, exist_ok=True)
     items, year, _ = agent.get_items(setup["block_id"], setup["trial_id"])
-    aspiration = np.asarray(setup["aspiration"], dtype=float)
+    aspiration = setup["aspiration"]
 
-    pf_raw, _ = obtain_front(
-        aspiration=aspiration,
-        items=items,
-        capacity=SALARY_CAP[year],
-        setup=setup,
-        cache_path=run_dir / "eda_results.pkl",
-    )
-    pf, _, info = prepare_front(pf_raw, run_dir, setup)
-    mrs_params = mrs.get_mrs_params()
+    pf_raw = obtain_front(aspiration, items, SALARY_CAP[year], setup, run_dir / "eda_results.pkl")
+    pf, info = prepare_front(pf_raw, run_dir, setup)
     obj_weight = compute_obj_weight(pf, aspiration)
-    query_idx, query_pt = mrs.get_query_point(
-        info["data"], aspiration, info["iqr"]
-    )
-
-    return run_inner_loop(
-        info=info,
-        mrs_params=mrs_params,
-        aspiration=aspiration,
-        obj_weight=obj_weight,
-        query_idx=query_idx,
-        query_pt=query_pt,
-        n_inner=n_inner,
-        run_dir=run_dir,
-        outer_i=0,
-        radius_agg=radius_agg,
-    )
-
-
-def run_outer_example(run_dir, setup, n_outer=5, radius_agg=RADIUS_AGG):
-    """Run one inner step per outer iteration and update the aspiration."""
-    return run_outer_loop(
-        n_outer=n_outer,
-        run_dir=run_dir,
-        setup=setup,
-        radius_agg=radius_agg,
-    )
+    query_idx, query_pt = mrs.get_query_point(info["data"], aspiration, info["iqr"])
+    return run_inner_loop(info, mrs.get_mrs_params(), aspiration, obj_weight, query_idx, query_pt,
+                          n_inner, run_dir, 0, radius_agg)
 
 
 def run_batch(output_dir, sub_ids, block_id, trial_ids, n_outer, overwrite=False,
               radius_agg=RADIUS_AGG):
     """Run the outer loop for every (subject, trial). Each run's results go to
     output_dir/sub_{s}/block_{b}_trial_{t}/; finished runs are skipped unless overwrite."""
-    output_dir = Path(output_dir)
     failures = []
     for sub_id in sub_ids:
         for trial_id in trial_ids:
@@ -148,15 +88,14 @@ def run_batch(output_dir, sub_ids, block_id, trial_ids, n_outer, overwrite=False
                 continue
             print(f"\n##### sub {sub_id} block {block_id} trial {trial_id} #####")
             try:
-                setup = make_subject_setup(sub_id, block_id, trial_id)
+                setup = make_setup(sub_id, block_id, trial_id)
                 setup["radius_agg"] = radius_agg
-                records, summary = run_outer_example(run_dir, setup, n_outer, radius_agg)
+                records, summary = run_outer_loop(n_outer, run_dir, setup, radius_agg)
             except Exception as exc:
                 traceback.print_exc()
                 failures.append((sub_id, trial_id, repr(exc)))
                 continue
-            with open(result_path, "wb") as f:
-                pickle.dump({"setup": setup, "records": records, "outer_summary": summary}, f)
+            save_records({"setup": setup, "records": records, "outer_summary": summary}, result_path)
 
     if failures:
         print(f"\n{len(failures)} run(s) failed:")
@@ -194,13 +133,12 @@ def main():
         )
         return
 
-    setup = make_setup()
+    setup = make_setup(sub_id=2, block_id=2, trial_id=15)
+    run_dir = args.output / f"{args.mode}_{args.radius_agg}"
     if args.mode == "inner":
-        run_inner_example(args.output / f"inner_{args.radius_agg}", setup, args.steps,
-                          args.radius_agg)
+        run_inner_example(run_dir, setup, args.steps, args.radius_agg)
     else:
-        run_outer_example(args.output / f"outer_{args.radius_agg}", setup, args.steps,
-                          args.radius_agg)
+        run_outer_loop(args.steps, run_dir, setup, args.radius_agg)
 
 
 if __name__ == "__main__":
