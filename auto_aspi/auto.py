@@ -1,4 +1,5 @@
 import sys
+from itertools import count
 from pathlib import Path
 import numpy as np
 import pickle
@@ -227,15 +228,18 @@ def compute_obj_weight(pf, reference_point):
 # Run outer loop (one inner step per outer step)
 # ---------------------------------------------------------------------------
 def run_outer_loop(n_outer, run_dir, setup, radius_agg=RADIUS_AGG, max_beta_tol=MAX_BETA_TOL):
-    """Run up to n_outer outer steps; stop early once even the cheapest objective costs
-    too much to improve: max(betas_weighted) < max_beta_tol."""
+    """Run outer steps until convergence, i.e. until even the cheapest objective costs too
+    much to improve: max(betas_weighted) < max_beta_tol. Also stop, unconverged, if the next
+    aspiration was already used: the EDA seed is fixed, so the loop would only repeat itself.
+    There is no step limit: n_outer is only used by the commented-out capped version."""
     run_dir = Path(run_dir)
     items, year, _ = agent.get_items(setup["block_id"], setup["trial_id"])
     mrs_params = mrs.get_mrs_params()
     aspiration = np.asarray(setup["aspiration"], dtype=float)
     all_records, outer_summary = [], []
 
-    for outer_i in range(n_outer):
+    # for outer_i in range(n_outer):  # capped version: run up to n_outer steps
+    for outer_i in count():  # run until convergence
         print(f"=== outer step {outer_i}: aspiration {np.round(aspiration, 1)} ===")
         outer_dir = run_dir / f"outer_{outer_i:02d}"
         outer_dir.mkdir(parents=True, exist_ok=True)
@@ -252,6 +256,7 @@ def run_outer_loop(n_outer, run_dir, setup, radius_agg=RADIUS_AGG, max_beta_tol=
         aspiration = record["query_pt"] if record["target"] is None else record["target"]
         max_beta = float(record["betas_weighted"].max())
         converged = max_beta < max_beta_tol
+        stuck = any(np.allclose(aspiration, r["aspiration"]) for r in all_records)
         outer_summary.append({
             "pf_size": len(pf),
             "next_aspiration": aspiration.copy(),
@@ -259,9 +264,11 @@ def run_outer_loop(n_outer, run_dir, setup, radius_agg=RADIUS_AGG, max_beta_tol=
             "converged": converged,
         })
         print(f"outer step {outer_i}: max(betas_weighted) {max_beta:.3f} (stop below {max_beta_tol})")
-        if converged:
+        if converged or stuck:
             break
 
-    print(f"outer loop {'converged' if converged else 'reached n_outer'} after {len(all_records)} steps")
+    # Capped version:
+    # print(f"outer loop {'converged' if converged else 'reached n_outer'} after {len(all_records)} steps")
+    print(f"outer loop {'converged' if converged else 'stopped: aspiration repeats'} after {len(all_records)} steps")
     save_records(all_records, run_dir / "outer_records.pkl")
     return all_records, outer_summary
